@@ -1,0 +1,127 @@
+createGameSession
+- Seems to be the starting point
+- Creates a game session and sets the neccesary variables
+- Game initial status is WaitingForPlayers
+- 
+
+
+joinUsers
+- Fetches the current game session account
+- Session status has to be WaitingForPlayers
+- Checks if all slots filled
+- if not, transfer "session_bet" amount from player to vault
+- Add player to selected team (A|B)
+
+distributeWinnings
+- ensure theres at least 2 remaining players (one team == 2)
+- player loop
+- - calculate kills and spawns, 
+
+
+AI Explaination
+### Gameplay Flow Overview
+
+This Solana program's gameplay revolves around multiplayer wagering sessions in team-based modes (e.g., 1v1, 3v3, 5v5), with two main variants: "Winner Takes All" (where the victorious team claims the entire pot) and "Pay to Spawn" (where earnings depend on individual performance via kills and spawns). The flow is managed by a "game server" authority (likely an off-chain entity controlling game logic). I'll explain the end-to-end flow step by step, incorporating **every function/instruction** from the codebase (from `lib.rs` and supporting files). This ensures all entry points are covered, even if some (like refunds) are optional or error-handling paths.
+
+The flow assumes a typical game progression but includes branches for different modes and outcomes. All actions involve token transfers using a specific SPL token (defined by `TOKEN_ID`), with security checks for game status, authorities, and PDAs.
+
+#### 1. **Session Creation (create_game_session)**
+   - **Initiator**: Game server (authority).
+   - **What Happens**: The game server calls `create_game_session` to initialize a new game session PDA. It sets the session ID, bet amount per player, game mode (e.g., `WinnerTakesAllThreeVsThree` or `PayToSpawnFiveVsFive`), and starts in `WaitingForPlayers` status. A vault PDA and associated token account are created to hold bets. No bets are placed yet—this is just setup.
+   - **Key Checks**: Validates the mint (must match `TOKEN_ID`).
+   - **Outcome**: Session is ready for players. Timestamp is recorded for potential future use.
+   - **Transition**: Moves to player joining phase.
+
+#### 2. **Player Joining (join_user)**
+   - **Initiator**: Individual players (users signing the transaction).
+   - **What Happens**: Players call `join_user` to join a team (0 for Team A, 1 for Team B). They transfer the session bet amount from their token account to the vault. The player is added to an empty slot in the team, starting with 10 spawns (lives) and 0 kills. This repeats until both teams are full (based on mode, e.g., 3 players per team in 3v3).
+   - **Key Checks**: Game must be in `WaitingForPlayers`; teams aren't full; token transfer succeeds.
+   - **Outcome**: Once both teams are full (checked via `check_all_filled`), the status auto-updates to `InProgress`. All players have bet in, and the vault holds the pot.
+   - **Transition**: Game starts—now kills and spawns can be recorded.
+
+#### 3. **Gameplay Loop (record_kill and pay_to_spawn)**
+   - **During Active Game**: The game is now `InProgress`. Off-chain game logic (e.g., a server) detects events and invokes on-chain updates.
+   
+   - **Recording Kills (record_kill)**:
+     - **Initiator**: Game server (authority).
+     - **What Happens**: Called via `record_kill` when a kill occurs. It increases the killer's kill count and decreases the victim's spawns by 1 (simulating a death/loss of life). This affects final payouts in Pay to Spawn modes.
+     - **Key Checks**: Game must be `InProgress`; killer and victim must be valid players in their teams; authority must match the session creator.
+     - **Outcome**: Updates player stats in the `Team` structs. If spawns reach 0, a player might be "out" (though not enforced on-chain—likely handled off-chain).
+     - **Usage in Flow**: Repeated as needed during the match to track performance.
+
+   - **Paying for Extra Spawns (pay_to_spawn)** (Only in Pay to Spawn modes):
+     - **Initiator**: Players (users signing).
+     - **What Happens**: A player calls `pay_to_spawn` to buy 10 additional spawns by transferring the session bet amount to the vault. This is like an in-game purchase for extra lives.
+     - **Key Checks**: Game must be `InProgress` and in a Pay to Spawn mode (e.g., `PayToSpawnOneVsOne`); player must be in the session.
+     - **Outcome**: Adds 10 to the player's `player_spawns`. Increases the vault pot, benefiting potential payouts.
+     - **Usage in Flow**: Optional—players can call this multiple times if they run low on spawns during extended matches.
+
+   - **Loop Continuation**: `record_kill` and `pay_to_spawn` alternate as the game progresses until an end condition (e.g., time limit, all spawns depleted on one team—decided off-chain).
+
+#### 4. **Game Resolution (distribute_winnings or refund_wager)**
+   - **Initiator**: Game server (authority).
+   - **What Happens**: Once the game ends (off-chain decision), the server calls one of these to close out.
+
+     - **Distributing Winnings (distribute_winnings)**:
+       - This is the primary end path. It branches based on mode:
+         - **Winner Takes All Modes** (calls `distribute_all_winnings_handler` internally):
+           - Specifies a `winning_team` (0 or 1).
+           - Each winner receives twice the bet amount (their bet back plus an equal share from losers). Transfers from vault to winners' token accounts.
+           - Requires remaining accounts for winners and their token accounts.
+         - **Pay to Spawn Modes** (calls `distribute_pay_spawn_earnings` internally):
+           - No "winning team"—payouts are individual.
+           - Each player's earnings = (kills + remaining spawns) * (bet / 10). (Note: Code has an audit comment questioning if this sum is intended or should be a difference like kills - deaths.)
+           - Transfers from vault to players' token accounts based on performance.
+       - **Key Checks**: Authority must match; game not already completed; remaining accounts match players/winners and their token accounts; mint matches `TOKEN_ID`.
+       - **Outcome**: Vault is drained; status set to `Completed`.
+
+     - **Refunding Wagers (refund_wager)** (Alternative path, e.g., for canceled or invalid games):
+       - Refunds the full bet to every player (even defaults are skipped).
+       - Transfers from vault back to players' token accounts.
+       - Requires remaining accounts for all players and their token accounts.
+       - **Key Checks**: Similar to distribution—authority, mint, etc.
+       - **Outcome**: All bets returned; status set to `Completed`. Used if the game doesn't proceed or is aborted.
+
+#### Post-Game
+- Once `Completed`, no further actions (e.g., no more joins, kills, or spawns). The session PDA persists for records, but the game is over.
+- Total Pot Management: In Winner Takes All, pot = bet * players * 2 teams. In Pay to Spawn, pot grows with extra spawns and pays out proportionally.
+
+This covers **every function**: `create_game_session`, `join_user`, `record_kill`, `pay_to_spawn`, `distribute_winnings` (including its internal handlers `distribute_all_winnings_handler` and `distribute_pay_spawn_earnings`), and `refund_wager`. Note that utilities like token transfers (from `utils.rs`) are helpers, not entry points.
+
+### Text-Based Diagram of the Flow
+Here's a simple flowchart in text (using Markdown for clarity) to visualize the sequence:
+
+```
+[Start]
+  |
+  v
+Game Server: create_game_session --> Session PDA Created (WaitingForPlayers)
+  |
+  v
+Players Loop: join_user (Pay Bet, Join Team) --> Teams Filling (Start with 10 Spawns)
+  | (Repeat until full)
+  v
+All Filled? --> Yes --> Status: InProgress
+  |
+  v
+Gameplay Loop:
+  - Game Server: record_kill (Kill: +1 Kill, -1 Spawn for Victim)
+  - (If PayToSpawn Mode) Players: pay_to_spawn (Pay Bet --> +10 Spawns)
+  | (Repeat as game runs)
+  v
+Game Ends (Off-Chain Decision)
+  |
+  +--> Normal End: Game Server: distribute_winnings
+       |
+       +--> WinnerTakesAll: distribute_all_winnings_handler (Winners Get 2x Bet)
+       |
+       +--> PayToSpawn: distribute_pay_spawn_earnings (Payout = (Kills + spawns ) * (bet/10) )
+  |
+  +--> Abort/Cancel: Game Server: refund_wager (Refund Bet to All)
+  |
+  v
+Status: Completed
+[End]
+```
+
+If you'd like a more visual diagram (e.g., a generated image like a flowchart), please confirm, and I can create one!
